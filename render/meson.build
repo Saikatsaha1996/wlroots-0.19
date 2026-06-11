@@ -41,9 +41,22 @@ if 'gles2' in renderers or 'auto' in renderers
 			)
 		endif
 	endif
-	gbm = dependency('gbm', required: 'gles2' in renderers)
-	if egl.found() and gbm.found()
-		wlr_deps += [egl, gbm]
+
+#	gbm = dependency('gbm', required: 'gles2' in renderers)
+#	if egl.found() and gbm.found()
+#		wlr_deps += [egl, gbm]
+#		wlr_files += files('egl.c')
+#		internal_features += { 'egl': true }
+#	endif
+#	subdir('gles2')
+#endif
+
+	gbm = dependency('gbm', required: host_machine.system() != 'android' and 'gles2' in renderers)
+	if egl.found() and (gbm.found() or host_machine.system() == 'android')
+		wlr_deps += [egl]
+		if gbm.found()
+			wlr_deps += [gbm]
+		endif
 		wlr_files += files('egl.c')
 		internal_features += { 'egl': true }
 	endif

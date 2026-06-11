@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <gbm.h>
+#include <xf86drm.h>
 #include <wlr/render/egl.h>
 #include <wlr/util/log.h>
 #include <wlr/util/region.h>
@@ -204,11 +205,18 @@ static struct wlr_egl *egl_create(void) {
 
 	wlr_log(WLR_INFO, "Supported EGL client extensions: %s", client_exts_str);
 
+
+#ifdef __ANDROID__
+	/* Android EGL 1.5 provides platform functions natively,
+	 * not via EGL_EXT_platform_base extension. */
+	wlr_log(WLR_INFO, "Android: skipping EGL_EXT_platform_base check");
+#else
+
 	if (!check_egl_ext(client_exts_str, "EGL_EXT_platform_base")) {
 		wlr_log(WLR_ERROR, "EGL_EXT_platform_base not supported");
 		return NULL;
 	}
-
+#endif
 	struct wlr_egl *egl = calloc(1, sizeof(*egl));
 	if (egl == NULL) {
 		wlr_log_errno(WLR_ERROR, "Allocation failed");
@@ -297,6 +305,7 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
 		check_egl_ext(display_exts_str, "EGL_EXT_create_context_robustness");
 
 	const char *device_exts_str = NULL, *driver_name = NULL;
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 	if (egl->exts.EXT_device_query) {
 		EGLAttrib device_attrib;
 		if (!egl->procs.eglQueryDisplayAttribEXT(egl->display,
@@ -324,7 +333,6 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
 			check_egl_ext(device_exts_str, "EGL_EXT_device_drm");
 		egl->exts.EXT_device_drm_render_node =
 			check_egl_ext(device_exts_str, "EGL_EXT_device_drm_render_node");
-
 		// The only way a non-DRM device is selected is when the user
 		// explicitly picks software rendering
 		if (check_egl_ext(device_exts_str, "EGL_MESA_device_software")) {
@@ -338,6 +346,7 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
 			}
 		}
 	}
+#endif
 
 	if (!check_egl_ext(display_exts_str, "EGL_KHR_no_config_context") &&
 			!check_egl_ext(display_exts_str, "EGL_MESA_configless_context")) {
@@ -454,7 +463,7 @@ static bool egl_init(struct wlr_egl *egl, EGLenum platform,
 }
 
 static bool device_has_name(const drmDevice *device, const char *name);
-
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 static EGLDeviceEXT get_egl_device_from_drm_fd(struct wlr_egl *egl,
 		int drm_fd) {
 	if (egl->procs.eglQueryDevicesEXT == NULL) {
@@ -532,7 +541,9 @@ static EGLDeviceEXT get_egl_device_from_drm_fd(struct wlr_egl *egl,
 
 	return egl_device;
 }
+#endif
 
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 static int open_render_node(int drm_fd) {
 	char *render_name = drmGetRenderDeviceNameFromFd(drm_fd);
 	if (render_name == NULL) {
@@ -554,6 +565,8 @@ static int open_render_node(int drm_fd) {
 	free(render_name);
 	return render_fd;
 }
+#endif
+
 
 struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 	bool allow_software = drm_fd < 0;
@@ -564,6 +577,7 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 		return NULL;
 	}
 
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 	if (egl->exts.EXT_platform_device) {
 		/*
 		 * Search for the EGL device matching the DRM fd using the
@@ -581,8 +595,9 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 	} else {
 		wlr_log(WLR_DEBUG, "EXT_platform_device not supported");
 	}
-
+#endif
 	if (egl->exts.KHR_platform_gbm && drm_fd >= 0) {
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 		int gbm_fd = open_render_node(drm_fd);
 		if (gbm_fd < 0) {
 			wlr_log(WLR_ERROR, "Failed to open DRM render node");
@@ -595,14 +610,18 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 			wlr_log(WLR_ERROR, "Failed to create GBM device");
 			goto error;
 		}
+#endif
 
 		if (egl_init(egl, EGL_PLATFORM_GBM_KHR, egl->gbm_device, allow_software)) {
 			wlr_log(WLR_DEBUG, "Using EGL_PLATFORM_GBM_KHR");
 			return egl;
 		}
-
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 		gbm_device_destroy(egl->gbm_device);
 		close(gbm_fd);
+#else
+		goto error;
+#endif
 	} else {
 		wlr_log(WLR_DEBUG, "KHR_platform_gbm not supported");
 	}

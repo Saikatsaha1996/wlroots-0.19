@@ -540,12 +540,21 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
 	wlr_log(WLR_INFO, "GL vendor: %s", glGetString(GL_VENDOR));
 	wlr_log(WLR_INFO, "GL renderer: %s", glGetString(GL_RENDERER));
 	wlr_log(WLR_INFO, "Supported GLES2 extensions: %s", exts_str);
-
+#ifdef __ANDROID__
+	/* Android uses EGL_ANDROID_image_native_buffer instead of
+	 * EGL_EXT_image_dma_buf_import for GPU buffer import. The DMA-BUF
+	 * path will be handled via AHardwareBuffer in a later phase. */
+	if (!renderer->egl->exts.EXT_image_dma_buf_import) {
+		wlr_log(WLR_INFO, "EGL_EXT_image_dma_buf_import not available "
+			"(using Android native buffer path)");
+	}
+#else
 	if (!renderer->egl->exts.EXT_image_dma_buf_import) {
 		wlr_log(WLR_ERROR, "EGL_EXT_image_dma_buf_import not supported");
 		free(renderer);
 		return NULL;
 	}
+#endif
 	if (!check_gl_ext(exts_str, "GL_EXT_texture_format_BGRA8888")) {
 		wlr_log(WLR_ERROR, "BGRA8888 format not supported by GLES2");
 		free(renderer);
