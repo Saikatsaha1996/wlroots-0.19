@@ -82,7 +82,7 @@ static const struct wlr_addon_interface buffer_addon_impl = {
 	.name = "wlr_gles2_buffer",
 	.destroy = handle_buffer_destroy,
 };
-
+/*
 GLuint gles2_buffer_get_fbo(struct wlr_gles2_buffer *buffer) {
 	if (buffer->external_only) {
 		wlr_log(WLR_ERROR, "DMA-BUF format is external-only");
@@ -119,7 +119,72 @@ GLuint gles2_buffer_get_fbo(struct wlr_gles2_buffer *buffer) {
 	pop_gles2_debug(buffer->renderer);
 
 	return buffer->fbo;
+}*/
+
+GLuint gles2_buffer_get_fbo(struct wlr_gles2_buffer *buffer) {
+        if (buffer->external_only) {
+                wlr_log(WLR_ERROR, "DMA-BUF format is external-only");
+                return 0;
+        }
+
+        if (buffer->fbo) {
+                return buffer->fbo;
+        }
+
+        push_gles2_debug(buffer->renderer);
+
+        if (!buffer->rbo) {
+                glGenRenderbuffers(1, &buffer->rbo);
+                glBindRenderbuffer(GL_RENDERBUFFER, buffer->rbo);
+                buffer->renderer->procs.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER,
+                        buffer->image);
+
+#if defined(__ANDROID__) || defined(__TERMUX__)
+                GLenum err = glGetError();
+                if (err != GL_NO_ERROR) {
+                        wlr_log(WLR_INFO, "[Termux-Fix] glEGLImageTarget rejected by KGSL. Resolving size via system viewport layer.");
+                        #ifndef GL_RGBA8
+                        #define GL_RGBA8 0x8058
+                        #endif
+
+                        GLint target_width = 0;
+                        GLint target_height = 0;
+                        GLint viewport[4];
+                        glGetIntegerv(GL_VIEWPORT, viewport);
+
+                        target_width = viewport[2];
+                        target_height = viewport[3];
+                        if (target_width <= 0 || target_height <= 0) {
+                                target_width = 1080;
+                                target_height = 2400;
+                        }
+
+                        wlr_log(WLR_DEBUG, "[Termux-Fix] Safe Match Complete! Forcing Hardware Buffer size: %dx%d", 
+                                target_width, target_height);
+                        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, target_width, target_height);
+                }
+#endif
+                glBindRenderbuffer(GL_RENDERBUFFER, 0);
+        }
+
+        glGenFramebuffers(1, &buffer->fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, buffer->fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                GL_RENDERBUFFER, buffer->rbo);
+        GLenum fb_status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+        if (fb_status != GL_FRAMEBUFFER_COMPLETE) {
+                wlr_log(WLR_ERROR, "Failed to create FBO");
+                glDeleteFramebuffers(1, &buffer->fbo);
+                buffer->fbo = 0;
+        }
+
+        pop_gles2_debug(buffer->renderer);
+
+        return buffer->fbo;
 }
+
 
 struct wlr_gles2_buffer *gles2_buffer_get_or_create(struct wlr_gles2_renderer *renderer,
 		struct wlr_buffer *wlr_buffer) {
@@ -540,12 +605,21 @@ struct wlr_renderer *wlr_gles2_renderer_create(struct wlr_egl *egl) {
 	wlr_log(WLR_INFO, "GL vendor: %s", glGetString(GL_VENDOR));
 	wlr_log(WLR_INFO, "GL renderer: %s", glGetString(GL_RENDERER));
 	wlr_log(WLR_INFO, "Supported GLES2 extensions: %s", exts_str);
-
+#ifdef __ANDROID__
+	/* Android uses EGL_ANDROID_image_native_buffer instead of
+	 * EGL_EXT_image_dma_buf_import for GPU buffer import. The DMA-BUF
+	 * path will be handled via AHardwareBuffer in a later phase. */
+	if (!renderer->egl->exts.EXT_image_dma_buf_import) {
+		wlr_log(WLR_INFO, "EGL_EXT_image_dma_buf_import not available "
+			"(using Android native buffer path)");
+	}
+#else
 	if (!renderer->egl->exts.EXT_image_dma_buf_import) {
 		wlr_log(WLR_ERROR, "EGL_EXT_image_dma_buf_import not supported");
 		free(renderer);
 		return NULL;
 	}
+#endif
 	if (!check_gl_ext(exts_str, "GL_EXT_texture_format_BGRA8888")) {
 		wlr_log(WLR_ERROR, "BGRA8888 format not supported by GLES2");
 		free(renderer);

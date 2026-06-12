@@ -203,7 +203,7 @@ static void handle_display_destroy(struct wl_listener *listener, void *data) {
 	struct wlr_drm *drm = wl_container_of(listener, drm, display_destroy);
 	drm_destroy(drm);
 }
-
+/*
 struct wlr_drm *wlr_drm_create(struct wl_display *display,
 		struct wlr_renderer *renderer) {
 	int drm_fd = wlr_renderer_get_drm_fd(renderer);
@@ -269,4 +269,85 @@ error:
 	free(drm->node_name);
 	free(drm);
 	return NULL;
+}*/
+
+struct wlr_drm *wlr_drm_create(struct wl_display *display,
+                struct wlr_renderer *renderer) {
+        char *node_name = NULL;
+
+#if defined(__ANDROID__) || defined(__TERMUX__)
+        wlr_log(WLR_INFO, "[Termux-Fix] Bypassing drmGetDevice2 for Android. Forcing kgsl dummy node.");
+        node_name = strdup("/dev/kgsl-3d0");
+#else
+        int drm_fd = wlr_renderer_get_drm_fd(renderer);
+        if (drm_fd < 0) {
+                wlr_log(WLR_ERROR, "Failed to get DRM FD from renderer");
+                return NULL;
+        }
+
+        drmDevice *dev = NULL;
+        if (drmGetDevice2(drm_fd, 0, &dev) != 0) {
+                wlr_log(WLR_ERROR, "drmGetDevice2 failed");
+                return NULL;
+        }
+
+        if (dev->available_nodes & (1 << DRM_NODE_RENDER)) {
+                node_name = strdup(dev->nodes[DRM_NODE_RENDER]);
+        } else {
+                assert(dev->available_nodes & (1 << DRM_NODE_PRIMARY));
+                wlr_log(WLR_DEBUG, "No DRM render node available, "
+                        "falling back to primary node '%s'", dev->nodes[DRM_NODE_PRIMARY]);
+                node_name = strdup(dev->nodes[DRM_NODE_PRIMARY]);
+        }
+        drmFreeDevice(&dev);
+#endif
+
+        if (node_name == NULL) {
+                return NULL;
+        }
+
+        struct wlr_drm *drm = calloc(1, sizeof(*drm));
+        if (drm == NULL) {
+                free(node_name);
+                return NULL;
+        }
+
+        drm->node_name = node_name;
+        wl_signal_init(&drm->events.destroy);
+
+        const struct wlr_drm_format_set *formats =
+                wlr_renderer_get_texture_formats(renderer, WLR_BUFFER_CAP_DMABUF);
+
+        if (formats == NULL) {
+                wlr_log(WLR_INFO, "[Termux-Fix] DMABUF formats NULL, trying fallback texture formats");
+                formats = wlr_renderer_get_texture_formats(renderer, WLR_BUFFER_CAP_SHM);
+        }
+
+        if (formats == NULL) {
+                goto error;
+        }
+
+        if (!wlr_drm_format_set_copy(&drm->formats, formats)) {
+                goto error;
+        }
+
+        drm->global = wl_global_create(display, &wl_drm_interface, WLR_DRM_VERSION,
+                drm, drm_bind);
+        if (drm->global == NULL) {
+                goto error;
+        }
+
+        drm->display_destroy.notify = handle_display_destroy;
+        wl_display_add_destroy_listener(display, &drm->display_destroy);
+
+        wlr_buffer_register_resource_interface(&buffer_resource_interface);
+
+        return drm;
+
+error:
+        wlr_drm_format_set_finish(&drm->formats);
+        free(drm->node_name);
+        free(drm);
+        return NULL;
 }
+

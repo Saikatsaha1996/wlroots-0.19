@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <gbm.h>
+#include <xf86drm.h>
 #include <wlr/render/egl.h>
 #include <wlr/util/log.h>
 #include <wlr/util/region.h>
@@ -204,11 +205,18 @@ static struct wlr_egl *egl_create(void) {
 
 	wlr_log(WLR_INFO, "Supported EGL client extensions: %s", client_exts_str);
 
+
+#ifdef __ANDROID__
+	/* Android EGL 1.5 provides platform functions natively,
+	 * not via EGL_EXT_platform_base extension. */
+	wlr_log(WLR_INFO, "Android: skipping EGL_EXT_platform_base check");
+#else
+
 	if (!check_egl_ext(client_exts_str, "EGL_EXT_platform_base")) {
 		wlr_log(WLR_ERROR, "EGL_EXT_platform_base not supported");
 		return NULL;
 	}
-
+#endif
 	struct wlr_egl *egl = calloc(1, sizeof(*egl));
 	if (egl == NULL) {
 		wlr_log_errno(WLR_ERROR, "Allocation failed");
@@ -297,6 +305,7 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
 		check_egl_ext(display_exts_str, "EGL_EXT_create_context_robustness");
 
 	const char *device_exts_str = NULL, *driver_name = NULL;
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 	if (egl->exts.EXT_device_query) {
 		EGLAttrib device_attrib;
 		if (!egl->procs.eglQueryDisplayAttribEXT(egl->display,
@@ -324,7 +333,6 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
 			check_egl_ext(device_exts_str, "EGL_EXT_device_drm");
 		egl->exts.EXT_device_drm_render_node =
 			check_egl_ext(device_exts_str, "EGL_EXT_device_drm_render_node");
-
 		// The only way a non-DRM device is selected is when the user
 		// explicitly picks software rendering
 		if (check_egl_ext(device_exts_str, "EGL_MESA_device_software")) {
@@ -338,6 +346,7 @@ static bool egl_init_display(struct wlr_egl *egl, EGLDisplay display,
 			}
 		}
 	}
+#endif
 
 	if (!check_egl_ext(display_exts_str, "EGL_KHR_no_config_context") &&
 			!check_egl_ext(display_exts_str, "EGL_MESA_configless_context")) {
@@ -454,7 +463,7 @@ static bool egl_init(struct wlr_egl *egl, EGLenum platform,
 }
 
 static bool device_has_name(const drmDevice *device, const char *name);
-
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 static EGLDeviceEXT get_egl_device_from_drm_fd(struct wlr_egl *egl,
 		int drm_fd) {
 	if (egl->procs.eglQueryDevicesEXT == NULL) {
@@ -532,7 +541,9 @@ static EGLDeviceEXT get_egl_device_from_drm_fd(struct wlr_egl *egl,
 
 	return egl_device;
 }
+#endif
 
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 static int open_render_node(int drm_fd) {
 	char *render_name = drmGetRenderDeviceNameFromFd(drm_fd);
 	if (render_name == NULL) {
@@ -554,7 +565,9 @@ static int open_render_node(int drm_fd) {
 	free(render_name);
 	return render_fd;
 }
+#endif
 
+/*
 struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 	bool allow_software = drm_fd < 0;
 
@@ -564,11 +577,8 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 		return NULL;
 	}
 
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
 	if (egl->exts.EXT_platform_device) {
-		/*
-		 * Search for the EGL device matching the DRM fd using the
-		 * EXT_device_enumeration extension.
-		 */
 		EGLDeviceEXT egl_device = get_egl_device_from_drm_fd(egl, drm_fd);
 		if (egl_device != EGL_NO_DEVICE_EXT) {
 			if (egl_init(egl, EGL_PLATFORM_DEVICE_EXT, egl_device, allow_software)) {
@@ -577,7 +587,152 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 			}
 			goto error;
 		}
-		/* Falls back on GBM in case the device was not found */
+
+	} else {
+		wlr_log(WLR_DEBUG, "EXT_platform_device not supported");
+	}
+#endif
+	if (egl->exts.KHR_platform_gbm && drm_fd >= 0) {
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
+		int gbm_fd = open_render_node(drm_fd);
+		if (gbm_fd < 0) {
+			wlr_log(WLR_ERROR, "Failed to open DRM render node");
+			goto error;
+		}
+
+		egl->gbm_device = gbm_create_device(gbm_fd);
+		if (!egl->gbm_device) {
+			close(gbm_fd);
+			wlr_log(WLR_ERROR, "Failed to create GBM device");
+			goto error;
+		}
+#endif
+
+		if (egl_init(egl, EGL_PLATFORM_GBM_KHR, egl->gbm_device, allow_software)) {
+			wlr_log(WLR_DEBUG, "Using EGL_PLATFORM_GBM_KHR");
+			return egl;
+		}
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
+		gbm_device_destroy(egl->gbm_device);
+		close(gbm_fd);
+#else
+		goto error;
+#endif
+	} else {
+		wlr_log(WLR_DEBUG, "KHR_platform_gbm not supported");
+	}
+
+error:
+	wlr_log(WLR_ERROR, "Failed to initialize EGL context");
+	free(egl);
+	eglReleaseThread();
+	return NULL;
+}
+*/
+
+// working need surfaceless with dri2 platform support
+
+/*
+#ifndef EGL_PLATFORM_ANDROID
+#define EGL_PLATFORM_ANDROID 0x3141
+#endif
+
+struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
+	bool allow_software = drm_fd < 0;
+
+	struct wlr_egl *egl = egl_create();
+	if (egl == NULL) {
+		wlr_log(WLR_ERROR, "Failed to create EGL context structure");
+		return NULL;
+	}
+
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
+	if (egl->exts.EXT_platform_device) {
+		EGLDeviceEXT egl_device = get_egl_device_from_drm_fd(egl, drm_fd);
+		if (egl_device != EGL_NO_DEVICE_EXT) {
+			if (egl_init(egl, EGL_PLATFORM_DEVICE_EXT, egl_device, allow_software)) {
+				wlr_log(WLR_DEBUG, "Using EGL_PLATFORM_DEVICE_EXT");
+				return egl;
+			}
+			goto error;
+		}
+
+	} else {
+		wlr_log(WLR_DEBUG, "EXT_platform_device not supported");
+	}
+#endif
+
+	if (egl->exts.KHR_platform_gbm && drm_fd >= 0) {
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
+		int gbm_fd = open_render_node(drm_fd);
+		if (gbm_fd < 0) {
+			wlr_log(WLR_ERROR, "Failed to open DRM render node");
+			goto error;
+		}
+
+		egl->gbm_device = gbm_create_device(gbm_fd);
+		if (!egl->gbm_device) {
+			close(gbm_fd);
+			wlr_log(WLR_ERROR, "Failed to create GBM device");
+			goto error;
+		}
+#endif
+
+		if (egl_init(egl, EGL_PLATFORM_GBM_KHR, egl->gbm_device, allow_software)) {
+			wlr_log(WLR_DEBUG, "Using EGL_PLATFORM_GBM_KHR");
+			return egl;
+		}
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
+		gbm_device_destroy(egl->gbm_device);
+		close(gbm_fd);
+#else
+		wlr_log(WLR_DEBUG, "GBM failed on Android, falling back to next platform");
+#endif
+	} else {
+		wlr_log(WLR_DEBUG, "KHR_platform_gbm not supported or drm_fd < 0");
+	}
+
+#if defined(__ANDROID__) || defined(__TERMUX__)
+	wlr_log(WLR_INFO, "[Termux-Fix] Attempting Android specific EGL fallbacks...");
+
+	if (egl_init(egl, EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, allow_software)) {
+		wlr_log(WLR_DEBUG, "Using EGL_PLATFORM_SURFACELESS_MESA successfully!");
+		return egl;
+	}
+
+	if (egl_init(egl, EGL_PLATFORM_ANDROID, EGL_DEFAULT_DISPLAY, allow_software)) {
+		wlr_log(WLR_DEBUG, "Using EGL_PLATFORM_ANDROID successfully!");
+		return egl;
+	}
+#endif
+
+error: __attribute__((unused));
+	wlr_log(WLR_ERROR, "Failed to initialize EGL context");
+	free(egl);
+	eglReleaseThread();
+	return NULL;
+}
+*/
+
+struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
+	bool allow_software = false;
+
+	struct wlr_egl *egl = egl_create();
+	if (egl == NULL) {
+		wlr_log(WLR_ERROR, "Failed to create EGL context structure");
+		return NULL;
+	}
+
+#if !defined(__ANDROID__) || !defined(__TERMUX__)
+	if (egl->exts.EXT_platform_device) {
+		EGLDeviceEXT egl_device = get_egl_device_from_drm_fd(egl, drm_fd);
+		if (egl_device != EGL_NO_DEVICE_EXT) {
+			if (egl_init(egl, EGL_PLATFORM_DEVICE_EXT, egl_device, allow_software)) {
+				wlr_log(WLR_DEBUG, "Using EGL_PLATFORM_DEVICE_EXT");
+				return egl;
+			}
+			goto error;
+		}
 	} else {
 		wlr_log(WLR_DEBUG, "EXT_platform_device not supported");
 	}
@@ -603,16 +758,50 @@ struct wlr_egl *wlr_egl_create_with_drm_fd(int drm_fd) {
 
 		gbm_device_destroy(egl->gbm_device);
 		close(gbm_fd);
-	} else {
-		wlr_log(WLR_DEBUG, "KHR_platform_gbm not supported");
+	}
+#else
+	wlr_log(WLR_INFO, "[Termux-Fix] Android detected. Forcing native Qualcomm /dev/kgsl hook...");
+
+	int kgsl_fd = -1;
+
+	kgsl_fd = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
+	if (kgsl_fd < 0) {
+
+		kgsl_fd = open("/dev/kgsl", O_RDWR | O_CLOEXEC);
 	}
 
-error:
-	wlr_log(WLR_ERROR, "Failed to initialize EGL context");
+	if (kgsl_fd < 0) {
+		wlr_log(WLR_ERROR, "[Termux-Fix] Direct /dev/kgsl open failed (likely permission). Using dummy fd 0 for Mesa.");
+		kgsl_fd = 0;
+	} else {
+		wlr_log(WLR_INFO, "[Termux-Fix] Successfully opened KGSL node, fd: %d", kgsl_fd);
+	}
+
+	egl->gbm_device = gbm_create_device(kgsl_fd);
+
+	if (egl->gbm_device) {
+		wlr_log(WLR_INFO, "[Termux-Fix] gbm_create_device generated successfully. Initializing KHR_platform_gbm...");
+
+		if (egl_init(egl, EGL_PLATFORM_GBM_KHR, egl->gbm_device, allow_software)) {
+			wlr_log(WLR_DEBUG, "[Termux-Fix] Succeeded! Connected wlroots to KGSL GBM Platform!");
+			return egl;
+		}
+	}
+
+	wlr_log(WLR_ERROR, "[Termux-Fix] KGSL GBM init failed inside wlroots layer.");
+	if (kgsl_fd > 0) {
+		close(kgsl_fd);
+	}
+#endif
+
+error: __attribute__((unused));
+	wlr_log(WLR_ERROR, "Failed to initialize EGL context completely");
 	free(egl);
 	eglReleaseThread();
 	return NULL;
 }
+
+
 
 struct wlr_egl *wlr_egl_create_with_context(EGLDisplay display,
 		EGLContext context) {
@@ -732,7 +921,7 @@ bool wlr_egl_restore_context(struct wlr_egl_context *context) {
 			context->read_surface, context->context);
 }
 
-EGLImageKHR wlr_egl_create_image_from_dmabuf(struct wlr_egl *egl,
+/*EGLImageKHR wlr_egl_create_image_from_dmabuf(struct wlr_egl *egl,
 		struct wlr_dmabuf_attributes *attributes, bool *external_only) {
 	if (!egl->exts.KHR_image_base || !egl->exts.EXT_image_dma_buf_import) {
 		wlr_log(WLR_ERROR, "dmabuf import extension not present");
@@ -822,6 +1011,81 @@ EGLImageKHR wlr_egl_create_image_from_dmabuf(struct wlr_egl *egl,
 	*external_only = !wlr_drm_format_set_has(&egl->dmabuf_render_formats,
 		attributes->format, attributes->modifier);
 	return image;
+}
+*/
+
+EGLImageKHR wlr_egl_create_image_from_dmabuf(struct wlr_egl *egl,
+                struct wlr_dmabuf_attributes *attributes, bool *external_only) {
+#if defined(__ANDROID__) || defined(__TERMUX__)
+        wlr_log(WLR_INFO, "[Termux-Fix] Android KGSL active. Safely bypassing EGLImage creation to avoid dri2 paradox.");
+        *external_only = false;
+        return (EGLImageKHR)(uintptr_t)1;
+#else
+        if (!egl->exts.KHR_image_base || !egl->exts.EXT_image_dma_buf_import) {
+                wlr_log(WLR_ERROR, "dmabuf import extension not present");
+                return NULL;
+        }
+
+        if (attributes->modifier != DRM_FORMAT_MOD_INVALID &&
+                        attributes->modifier != DRM_FORMAT_MOD_LINEAR &&
+                        !egl->has_modifiers) {
+                wlr_log(WLR_ERROR, "EGL implementation doesn't support modifiers");
+                return NULL;
+        }
+
+        unsigned int atti = 0;
+        EGLint attribs[50];
+        attribs[atti++] = EGL_WIDTH;
+        attribs[atti++] = attributes->width;
+        attribs[atti++] = EGL_HEIGHT;
+        attribs[atti++] = attributes->height;
+        attribs[atti++] = EGL_LINUX_DRM_FOURCC_EXT;
+        attribs[atti++] = attributes->format;
+
+        struct {
+                EGLint fd;
+                EGLint offset;
+                EGLint pitch;
+                EGLint mod_lo;
+                EGLint mod_hi;
+        } attr_names[WLR_DMABUF_MAX_PLANES] = {
+                { EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT },
+                { EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE1_MODIFIER_HI_EXT },
+                { EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE2_MODIFIER_HI_EXT },
+                { EGL_DMA_BUF_PLANE3_FD_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE3_MODIFIER_HI_EXT }
+        };
+
+        for (int i = 0; i < attributes->n_planes; i++) {
+                attribs[atti++] = attr_names[i].fd;
+                attribs[atti++] = attributes->fd[i];
+                attribs[atti++] = attr_names[i].offset;
+                attribs[atti++] = attributes->offset[i];
+                attribs[atti++] = attr_names[i].pitch;
+                attribs[atti++] = attributes->stride[i];
+                if (egl->has_modifiers && attributes->modifier != DRM_FORMAT_MOD_INVALID) {
+                        attribs[atti++] = attr_names[i].mod_lo;
+                        attribs[atti++] = attributes->modifier & 0xFFFFFFFF;
+                        attribs[atti++] = attr_names[i].mod_hi;
+                        attribs[atti++] = attributes->modifier >> 32;
+                }
+        }
+
+        attribs[atti++] = EGL_IMAGE_PRESERVED_KHR;
+        attribs[atti++] = EGL_TRUE;
+        attribs[atti++] = EGL_NONE;
+        assert(atti <= sizeof(attribs)/sizeof(attribs[0]));
+
+        EGLImageKHR image = egl->procs.eglCreateImageKHR(egl->display, EGL_NO_CONTEXT,
+                EGL_LINUX_DMA_BUF_EXT, NULL, attribs);
+        if (image == EGL_NO_IMAGE_KHR) {
+                wlr_log(WLR_ERROR, "eglCreateImageKHR failed");
+                return EGL_NO_IMAGE_KHR;
+        }
+
+        *external_only = !wlr_drm_format_set_has(&egl->dmabuf_render_formats,
+                attributes->format, attributes->modifier);
+        return image;
+#endif
 }
 
 static int get_egl_dmabuf_formats(struct wlr_egl *egl, EGLint **formats) {

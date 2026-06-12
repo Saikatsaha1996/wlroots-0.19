@@ -9,7 +9,7 @@
 #include "render/drm_format_set.h"
 #include "types/wlr_output.h"
 
-static struct wlr_swapchain *create_swapchain(struct wlr_output *output,
+/*static struct wlr_swapchain *create_swapchain(struct wlr_output *output,
 		int width, int height, uint32_t render_format, bool allow_modifiers) {
 	struct wlr_allocator *allocator = output->allocator;
 	assert(output->allocator != NULL);
@@ -46,6 +46,65 @@ static struct wlr_swapchain *create_swapchain(struct wlr_output *output,
 	struct wlr_swapchain *swapchain = wlr_swapchain_create(allocator, width, height, &format);
 	wlr_drm_format_finish(&format);
 	return swapchain;
+}
+*/
+
+static struct wlr_swapchain *create_swapchain(struct wlr_output *output,
+                int width, int height, uint32_t render_format, bool allow_modifiers) {
+        struct wlr_allocator *allocator = output->allocator;
+        assert(output->allocator != NULL);
+
+        const struct wlr_drm_format_set *display_formats =
+                wlr_output_get_primary_formats(output, allocator->buffer_caps);
+        struct wlr_drm_format format = {0};
+        if (!output_pick_format(output, display_formats, &format, render_format)) {
+
+#if defined(__ANDROID__) || defined(__TERMUX__)
+                wlr_log(WLR_INFO, "[Termux-Fix] Injecting Swapchain Hardware XRGB8888 for Qualcomm GPU.");
+                if (render_format == 0x34325241 || render_format == 0x34324241) {
+                        format.format = render_format;
+                } else {
+                        format.format = 0x34325258;
+                }
+                format.len = 1;
+                format.capacity = 1;
+                format.modifiers = malloc(sizeof(uint64_t));
+                //if (format.modifiers) {
+                if (format.modifiers != NULL) {
+                        format.modifiers[0] = 0; // DRM_FORMAT_MOD_LINEAR
+                }
+#else
+
+                wlr_log(WLR_ERROR, "Failed to pick primary buffer format for output '%s'",
+                        output->name);
+                return NULL;
+#endif
+        }
+
+        char *format_name = drmGetFormatName(format.format);
+        wlr_log(WLR_DEBUG, "Choosing primary buffer format %s (0x%08"PRIX32") for output '%s'",
+                format_name ? format_name : "<unknown>", format.format, output->name);
+        free(format_name);
+#if !defined(__ANDROID__) && !defined(__TERMUX__)
+        if (!allow_modifiers && (format.len != 1 || format.modifiers[0] != DRM_FORMAT_MOD_LINEAR)) {
+                if (!wlr_drm_format_has(&format, DRM_FORMAT_MOD_INVALID)) {
+                        wlr_log(WLR_DEBUG, "Implicit modifiers not supported");
+                        wlr_drm_format_finish(&format);
+                        return NULL;
+                }
+
+                format.len = 0;
+                if (!wlr_drm_format_add(&format, DRM_FORMAT_MOD_INVALID)) {
+                        wlr_log(WLR_DEBUG, "Failed to add implicit modifier to format");
+                        wlr_drm_format_finish(&format);
+                        return NULL;
+                }
+        }
+#endif
+
+        struct wlr_swapchain *swapchain = wlr_swapchain_create(allocator, width, height, &format);
+        wlr_drm_format_finish(&format);
+        return swapchain;
 }
 
 static bool test_swapchain(struct wlr_output *output,

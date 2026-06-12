@@ -2522,6 +2522,7 @@ error:
 	return NULL;
 }
 
+
 struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd) {
 	wlr_log(WLR_INFO, "The vulkan renderer is only experimental and "
 		"not expected to be ready for daily use");
@@ -2547,11 +2548,11 @@ struct wlr_renderer *wlr_vk_renderer_create_with_drm_fd(int drm_fd) {
 		vulkan_instance_destroy(ini);
 		return NULL;
 	}
-
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 	// Do not use the drm_fd that was passed in: we should prefer the render
 	// node even if a primary node was provided
 	dev->drm_fd = vulkan_open_phdev_drm_fd(phdev);
-
+#endif
 	return vulkan_renderer_create_for_device(dev);
 }
 

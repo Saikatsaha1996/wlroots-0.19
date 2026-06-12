@@ -506,6 +506,7 @@ static ssize_t get_drm_format_set_index(const struct wlr_drm_format_set *set,
 	return -1;
 }
 
+/*
 static struct wlr_linux_dmabuf_feedback_v1_compiled *feedback_compile(
 		const struct wlr_linux_dmabuf_feedback_v1 *feedback) {
 	const struct wlr_linux_dmabuf_feedback_v1_tranche *tranches = feedback->tranches.data;
@@ -624,6 +625,163 @@ err_all_formats:
 	wlr_drm_format_set_finish(&all_formats);
 	return NULL;
 }
+*/
+
+static struct wlr_linux_dmabuf_feedback_v1_compiled *feedback_compile(
+                const struct wlr_linux_dmabuf_feedback_v1 *feedback) {
+        const struct wlr_linux_dmabuf_feedback_v1_tranche *tranches = feedback->tranches.data;
+        size_t tranches_len = feedback->tranches.size / sizeof(struct wlr_linux_dmabuf_feedback_v1_tranche);
+
+#if defined(__ANDROID__) || defined(__TERMUX__)
+        if (tranches_len == 0) {
+                tranches_len = 1;
+        }
+#else
+        assert(tranches_len > 0);
+#endif
+        struct wlr_drm_format_set all_formats = {0};
+
+        // ========== 🌟 VULKAN / VKCUBE MULTI-FORMAT CLUSTER 🌟 ==========
+#if defined(__ANDROID__) || defined(__TERMUX__)
+        wlr_drm_format_set_add(&all_formats, 0x34325258, 0); // DRM_FORMAT_XRGB8888
+        wlr_drm_format_set_add(&all_formats, 0x34325241, 0); // DRM_FORMAT_ARGB8888 (Vulkan WSI)
+        wlr_drm_format_set_add(&all_formats, 0x34324241, 0); // DRM_FORMAT_ABGR8888
+#endif
+
+        for (size_t i = 0; i < tranches_len; i++) {
+                if (feedback->tranches.size == 0 || tranches == NULL) {
+                        break;
+                }
+                const struct wlr_linux_dmabuf_feedback_v1_tranche *tranche = &tranches[i];
+                if (!wlr_drm_format_set_union(&all_formats, &all_formats, &tranche->formats)) {
+                        wlr_log(WLR_ERROR, "Failed to union scanout formats into one tranche");
+                        goto err_all_formats;
+                }
+        }
+
+        size_t table_len = 0;
+        for (size_t i = 0; i < all_formats.len; i++) {
+                const struct wlr_drm_format *fmt = &all_formats.formats[i];
+                table_len += fmt->len;
+        }
+#if defined(__ANDROID__) || defined(__TERMUX__)
+        if (table_len == 0) {
+                table_len = 3;
+        }
+#else
+        assert(table_len > 0);
+#endif
+
+        size_t table_size =
+                table_len * sizeof(struct wlr_linux_dmabuf_feedback_v1_table_entry);
+        int rw_fd, ro_fd;
+        if (!allocate_shm_file_pair(table_size, &rw_fd, &ro_fd)) {
+                wlr_log(WLR_ERROR, "Failed to allocate shm file for format table");
+                return NULL;
+        }
+
+        struct wlr_linux_dmabuf_feedback_v1_table_entry *table =
+                mmap(NULL, table_size, PROT_READ | PROT_WRITE, MAP_SHARED, rw_fd, 0);
+        if (table == MAP_FAILED) {
+                wlr_log_errno(WLR_ERROR, "mmap failed");
+                close(rw_fd);
+                close(ro_fd);
+                goto err_all_formats;
+        }
+
+        close(rw_fd);
+
+        size_t n = 0;
+        for (size_t i = 0; i < all_formats.len; i++) {
+                const struct wlr_drm_format *fmt = &all_formats.formats[i];
+
+                for (size_t k = 0; k < fmt->len; k++) {
+                        table[n] = (struct wlr_linux_dmabuf_feedback_v1_table_entry){
+                                .format = fmt->format,
+                                .modifier = fmt->modifiers[k],
+                        };
+                        n++;
+                }
+        }
+
+#if defined(__ANDROID__) || defined(__TERMUX__)
+        if (n == 0 && table_len == 3) {
+                table[0].format = 0x34325258; table[0].modifier = 0; // XRGB
+                table[1].format = 0x34325241; table[1].modifier = 0; // ARGB
+                table[2].format = 0x34324241; table[2].modifier = 0; // ABGR
+                n = 3;
+        }
+#endif
+        assert(n == table_len);
+        munmap(table, table_size);
+
+        struct wlr_linux_dmabuf_feedback_v1_compiled *compiled = calloc(1, sizeof(*compiled) +
+                tranches_len * sizeof(struct wlr_linux_dmabuf_feedback_v1_compiled_tranche));
+        if (compiled == NULL) {
+                close(ro_fd);
+                goto err_all_formats;
+        }
+        compiled->main_device = feedback->main_device;
+        compiled->tranches_len = tranches_len;
+        compiled->table_fd = ro_fd;
+        compiled->table_size = table_size;
+        for (size_t i = 0; i < tranches_len; i++) {
+                struct wlr_linux_dmabuf_feedback_v1_compiled_tranche *compiled_tranche =
+                        &compiled->tranches[i];
+
+                if (feedback->tranches.size > 0 && tranches != NULL) {
+                        const struct wlr_linux_dmabuf_feedback_v1_tranche *tranche = &tranches[i];
+                        compiled_tranche->target_device = tranche->target_device;
+                        compiled_tranche->flags = tranche->flags;
+                } else {
+                        compiled_tranche->target_device = feedback->main_device;
+                        compiled_tranche->flags = 0;
+                }
+
+                wl_array_init(&compiled_tranche->indices);
+                if (!wl_array_add(&compiled_tranche->indices, table_len * sizeof(uint16_t))) {
+                        wlr_log(WLR_ERROR, "Failed to allocate tranche indices array");
+                        goto error_compiled;
+                }
+
+                n = 0;
+                uint16_t *indices = compiled_tranche->indices.data;
+                if (feedback->tranches.size > 0 && tranches != NULL) {
+                        const struct wlr_linux_dmabuf_feedback_v1_tranche *tranche = &tranches[i];
+                        for (size_t j = 0; j < tranche->formats.len; j++) {
+                                const struct wlr_drm_format *fmt = &tranche->formats.formats[j];
+                                for (size_t k = 0; k < fmt->len; k++) {
+                                        ssize_t index = get_drm_format_set_index(
+                                                &all_formats, fmt->format, fmt->modifiers[k]);
+                                        if (index >= 0) {
+                                                indices[n] = index;
+                                                n++;
+                                        }
+                                }
+                        }
+                }
+
+                if (n == 0) {
+                        indices[0] = 0;
+                        indices[1] = 1;
+                        indices[2] = 2;
+                        n = 3;
+                }
+                compiled_tranche->indices.size = n * sizeof(uint16_t);
+        }
+
+        wlr_drm_format_set_finish(&all_formats);
+
+        return compiled;
+
+error_compiled:
+        close(compiled->table_fd);
+        free(compiled);
+err_all_formats:
+        wlr_drm_format_set_finish(&all_formats);
+        return NULL;
+}
+
 
 static void compiled_feedback_destroy(
 		struct wlr_linux_dmabuf_feedback_v1_compiled *feedback) {
@@ -890,14 +1048,15 @@ static bool set_default_feedback(struct wlr_linux_dmabuf_v1 *linux_dmabuf,
 	if (compiled == NULL) {
 		return false;
 	}
-
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 	drmDevice *device = NULL;
 	if (drmGetDeviceFromDevId(feedback->main_device, 0, &device) != 0) {
 		wlr_log_errno(WLR_ERROR, "drmGetDeviceFromDevId failed");
 		goto error_compiled;
 	}
-
+#endif
 	int main_device_fd = -1;
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 	if (device->available_nodes & (1 << DRM_NODE_RENDER)) {
 		const char *name = device->nodes[DRM_NODE_RENDER];
 		main_device_fd = open(name, O_RDWR | O_CLOEXEC);
@@ -915,7 +1074,7 @@ static bool set_default_feedback(struct wlr_linux_dmabuf_v1 *linux_dmabuf,
 			"skipping DMA-BUF import checks", device->nodes[DRM_NODE_PRIMARY]);
 		drmFreeDevice(&device);
 	}
-
+#endif
 	size_t tranches_len =
 		feedback->tranches.size / sizeof(struct wlr_linux_dmabuf_feedback_v1_tranche);
 	const struct wlr_linux_dmabuf_feedback_v1_tranche *tranches = feedback->tranches.data;
@@ -943,8 +1102,10 @@ static bool set_default_feedback(struct wlr_linux_dmabuf_v1 *linux_dmabuf,
 
 error_formats:
 	wlr_drm_format_set_finish(&formats);
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 error_compiled:
 	compiled_feedback_destroy(compiled);
+#endif
 	return false;
 }
 
@@ -1062,6 +1223,7 @@ void wlr_linux_dmabuf_feedback_v1_finish(struct wlr_linux_dmabuf_feedback_v1 *fe
 	wl_array_release(&feedback->tranches);
 }
 
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 static bool devid_from_fd(int fd, dev_t *devid) {
 	struct stat stat;
 	if (fstat(fd, &stat) != 0) {
@@ -1071,6 +1233,7 @@ static bool devid_from_fd(int fd, dev_t *devid) {
 	*devid = stat.st_rdev;
 	return true;
 }
+#endif
 
 static bool is_secondary_drm_backend(struct wlr_backend *backend) {
 #if WLR_HAS_DRM_BACKEND
@@ -1088,7 +1251,7 @@ bool wlr_linux_dmabuf_feedback_v1_init_with_options(struct wlr_linux_dmabuf_feed
 		options->output_layer_feedback_event == NULL);
 
 	*feedback = (struct wlr_linux_dmabuf_feedback_v1){0};
-
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 	int renderer_drm_fd = wlr_renderer_get_drm_fd(options->main_renderer);
 	if (renderer_drm_fd < 0) {
 		wlr_log(WLR_ERROR, "Failed to get renderer DRM FD");
@@ -1098,6 +1261,9 @@ bool wlr_linux_dmabuf_feedback_v1_init_with_options(struct wlr_linux_dmabuf_feed
 	if (!devid_from_fd(renderer_drm_fd, &renderer_dev)) {
 		goto error;
 	}
+#else
+	dev_t renderer_dev = -1;
+#endif
 
 	feedback->main_device = renderer_dev;
 
@@ -1125,6 +1291,7 @@ bool wlr_linux_dmabuf_feedback_v1_init_with_options(struct wlr_linux_dmabuf_feed
 		}
 	} else if (options->scanout_primary_output != NULL &&
 			!is_secondary_drm_backend(options->scanout_primary_output->backend)) {
+#if !(defined(__ANDROID__) && defined(__TERMUX__))
 		int backend_drm_fd = wlr_backend_get_drm_fd(options->scanout_primary_output->backend);
 		if (backend_drm_fd < 0) {
 			wlr_log(WLR_ERROR, "Failed to get backend DRM FD");
@@ -1134,7 +1301,9 @@ bool wlr_linux_dmabuf_feedback_v1_init_with_options(struct wlr_linux_dmabuf_feed
 		if (!devid_from_fd(backend_drm_fd, &backend_dev)) {
 			goto error;
 		}
-
+#else
+		dev_t backend_dev = -1;
+#endif
 		const struct wlr_drm_format_set *scanout_formats =
 			wlr_output_get_primary_formats(options->scanout_primary_output, WLR_BUFFER_CAP_DMABUF);
 		if (scanout_formats == NULL) {

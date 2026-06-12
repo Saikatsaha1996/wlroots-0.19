@@ -558,7 +558,7 @@ static uint32_t output_compare_state(struct wlr_output *output,
 	}
 	return fields;
 }
-
+/*
 static bool output_basic_test(struct wlr_output *output,
 		const struct wlr_output_state *state) {
 	if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
@@ -681,6 +681,146 @@ static bool output_basic_test(struct wlr_output *output,
 	}
 
 	return true;
+}
+*/
+
+static bool output_basic_test(struct wlr_output *output,
+                const struct wlr_output_state *state) {
+        if (state->committed & WLR_OUTPUT_STATE_BUFFER) {
+                struct wlr_fbox src_box;
+                output_state_get_buffer_src_box(state, &src_box);
+
+                if (src_box.x < 0.0 || src_box.y < 0.0 ||
+                                src_box.x + src_box.width > state->buffer->width ||
+                                src_box.y + src_box.height > state->buffer->height) {
+                        wlr_log(WLR_ERROR, "Tried to commit with invalid buffer_src_box");
+                        return false;
+                }
+
+                if (wlr_fbox_empty(&src_box)) {
+                        wlr_log(WLR_ERROR, "Tried to commit with an empty buffer_src_box");
+                        return false;
+                }
+
+                int pending_width, pending_height;
+                output_pending_resolution(output, state, &pending_width, &pending_height);
+                struct wlr_box output_box = {
+                        .width = pending_width,
+                        .height = pending_height
+                };
+                struct wlr_box dst_box;
+                output_state_get_buffer_dst_box(state, &dst_box);
+                if (!wlr_box_intersection(&output_box, &output_box, &dst_box)) {
+                        wlr_log(WLR_ERROR, "Primary buffer is entirely off-screen or 0-sized");
+                        return false;
+                }
+        } else {
+                if (state->tearing_page_flip) {
+                        wlr_log(WLR_ERROR, "Tried to commit a tearing page flip without a buffer");
+                        return false;
+                }
+                if (state->committed & WLR_OUTPUT_STATE_WAIT_TIMELINE) {
+                        wlr_log(WLR_DEBUG, "Tried to set wait timeline without a buffer");
+                        return false;
+                }
+                if (state->committed & WLR_OUTPUT_STATE_SIGNAL_TIMELINE) {
+                        wlr_log(WLR_DEBUG, "Tried to set signal timeline without a buffer");
+                        return false;
+                }
+        }
+
+        if (state->committed & WLR_OUTPUT_STATE_RENDER_FORMAT) {
+                struct wlr_allocator *allocator = output->allocator;
+                assert(allocator != NULL);
+
+                const struct wlr_drm_format_set *display_formats =
+                        wlr_output_get_primary_formats(output, allocator->buffer_caps);
+                struct wlr_drm_format format = {0};
+                if (!output_pick_format(output, display_formats, &format, state->render_format)) {
+#if defined(__ANDROID__) || defined(__TERMUX__)
+                        wlr_log(WLR_INFO, "[Termux-Fix] Injecting Hardware XRGB8888 format for Qualcomm GPU.");
+                        if (state->render_format == 0x34325241 || state->render_format == 0x34324241) {
+                                format.format = state->render_format;
+                        } else {
+                                format.format = 0x34325258;
+                        }
+                        format.len = 1;
+                        format.capacity = 1;
+                        format.modifiers = malloc(sizeof(uint64_t));
+                        //if (format.modifiers) {
+                        if (format.modifiers != NULL) {
+                                format.modifiers[0] = 0; // DRM_FORMAT_MOD_LINEAR
+                        }
+                        goto skip_format_check;
+#else
+                        wlr_log(WLR_ERROR, "Failed to pick primary buffer format for output");
+                        return false;
+#endif
+                }
+
+                wlr_drm_format_finish(&format);
+        }
+
+#if defined(__ANDROID__) || defined(__TERMUX__)
+skip_format_check:
+#endif
+
+        bool enabled = output_pending_enabled(output, state);
+
+        if (enabled && (state->committed & (WLR_OUTPUT_STATE_ENABLED |
+                        WLR_OUTPUT_STATE_MODE))) {
+                int pending_width, pending_height;
+                output_pending_resolution(output, state,
+                        &pending_width, &pending_height);
+                if (pending_width == 0 || pending_height == 0) {
+                        wlr_log(WLR_DEBUG, "Tried to enable an output with a zero mode");
+                        return false;
+                }
+        }
+
+        if (!enabled && state->committed & WLR_OUTPUT_STATE_BUFFER) {
+                wlr_log(WLR_DEBUG, "Tried to commit a buffer on a disabled output");
+                return false;
+        }
+        if (!enabled && state->committed & WLR_OUTPUT_STATE_MODE) {
+                wlr_log(WLR_DEBUG, "Tried to modeset a disabled output");
+                return false;
+        }
+        if (!enabled && state->committed & WLR_OUTPUT_STATE_ADAPTIVE_SYNC_ENABLED) {
+                wlr_log(WLR_DEBUG, "Tried to enable adaptive sync on a disabled output");
+                return false;
+        }
+        if (!enabled && state->committed & WLR_OUTPUT_STATE_RENDER_FORMAT) {
+                wlr_log(WLR_DEBUG, "Tried to set format for a disabled output");
+                return false;
+        }
+        if (!enabled && state->committed & WLR_OUTPUT_STATE_GAMMA_LUT) {
+                wlr_log(WLR_DEBUG, "Tried to set the gamma lut on a disabled output");
+                return false;
+        }
+        if (!enabled && state->committed & WLR_OUTPUT_STATE_SUBPIXEL) {
+                wlr_log(WLR_DEBUG, "Tried to set the subpixel layout on a disabled output");
+                return false;
+        }
+
+        if (state->committed & WLR_OUTPUT_STATE_LAYERS) {
+                if (state->layers_len != (size_t)wl_list_length(&output->layers)) {
+                        wlr_log(WLR_DEBUG, "All output layers must be specified in wlr_output_state.layers");
+                        return false;
+                }
+
+                for (size_t i = 0; i < state->layers_len; i++) {
+                        state->layers[i].accepted = false;
+                }
+        }
+
+        if ((state->committed & (WLR_OUTPUT_STATE_WAIT_TIMELINE | WLR_OUTPUT_STATE_SIGNAL_TIMELINE)) &&
+                        !output->backend->features.timeline) {
+                wlr_log(WLR_DEBUG, "Wait/signal timelines are not supported for this output");
+                return false;
+        }
+
+        return true;
 }
 
 bool wlr_output_test_state(struct wlr_output *output,
